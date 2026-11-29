@@ -73,13 +73,21 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           report="$work/IPQuality.json"
-          if ! TERM=xterm timeout 600 bash ip.sh -x "$WEBSHARE_PROXY" -4 -n -p -f -o "$report" >"$work/script.log" 2>&1; then
-            echo "::error::IPQuality did not complete successfully; raw output withheld for privacy."
+          # Upstream ip.sh ends with an IPv6 conditional that returns 1
+          # after a successful IPv4-only run. Validate the report, not just $?.
+          script_rc=0
+          TERM=xterm timeout 600 bash ip.sh -x "$WEBSHARE_PROXY" -4 -n -p -f -o "$report" >"$work/script.log" 2>&1 || script_rc=$?
+          echo "IPQuality process exit code: $script_rc"
+          if [[ "$script_rc" != 0 && "$script_rc" != 1 ]]; then
+            echo "::error::IPQuality stopped unexpectedly; raw output withheld for privacy."
             exit 1
           fi
-          if ! jq -e --arg ip "$exit_ip" '.Head.IP == $ip and (.Info | type == "object") and (.Score | type == "object")' "$report" >/dev/null 2>&1; then
-            echo "::error::Report missing, invalid, or does not match the verified proxy exit; raw report withheld."
+          if ! jq -e --arg ip "$exit_ip" '.Head.IP == $ip and (.Info | type == "object") and (.Type | type == "object") and (.Score | type == "object") and (.Factor | type == "object") and (.Media | type == "object") and (.Mail | type == "object")' "$report" >/dev/null 2>&1; then
+            echo "::error::Report missing, invalid, incomplete, or does not match the verified proxy exit; raw report withheld."
             exit 1
+          fi
+          if [[ "$script_rc" == 1 ]]; then
+            echo "IPv4-only exit code 1 accepted after validating report structure and exit IP."
           fi
           mkdir -p "$RUNNER_TEMP/ipquality-encrypted"
           if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
