@@ -1,0 +1,98 @@
+name: Webshare IPQuality (private report)
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_report:
+        description: Run full IPQuality (requires REPORT_PASSWORD); otherwise check connectivity only
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webshare-ipquality
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out IPQuality
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify reviewed script and install dependencies
+        if: inputs.full_report
+        shell: bash
+        run: |
+          test "$(git hash-object ip.sh)" = ae2c5151e927a003db88e8d7239cc5975b2efc95 || {
+            echo "::error::ip.sh changed; review the new source before updating its pinned hash."
+            exit 1
+          }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq curl bc netcat-openbsd dnsutils iproute2 gnupg >/dev/null
+
+      - name: Test proxy and optionally generate encrypted report
+        shell: bash
+        env:
+          WEBSHARE_PROXY: ${{ secrets.WEBSHARE_PROXY }}
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+          FULL_REPORT: ${{ inputs.full_report }}
+        run: |
+          set -euo pipefail
+          umask 077
+          unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+          if [[ -z "$WEBSHARE_PROXY" ]]; then
+            echo "::error::Configure the WEBSHARE_PROXY repository secret first."
+            exit 1
+          fi
+          if [[ "$WEBSHARE_PROXY" != socks5://* ]]; then
+            echo "::error::WEBSHARE_PROXY must use the socks5:// scheme."
+            exit 1
+          fi
+          if [[ "$FULL_REPORT" == true && ${#REPORT_PASSWORD} -lt 24 ]]; then
+            echo "::error::Full report requires a separate strong REPORT_PASSWORD secret of at least 24 characters."
+            exit 1
+          fi
+          if ! exit_ip=$(curl --fail --silent --noproxy "" --proxy "$WEBSHARE_PROXY" --connect-timeout 15 --max-time 30 https://api.ipify.org 2>/dev/null); then
+            echo "::error::Webshare SOCKS5 connection or exit-IP request failed."
+            exit 1
+          fi
+          if ! python3 -c 'import ipaddress,sys; assert ipaddress.ip_address(sys.argv[1]).version == 4' "$exit_ip" >/dev/null 2>&1; then
+            echo "::error::Proxy did not return a valid IPv4 address."
+            exit 1
+          fi
+          echo "Webshare SOCKS5 connection succeeded. IPv4 exit verified (address withheld)."
+          if [[ "$FULL_REPORT" != true ]]; then
+            exit 0
+          fi
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          report="$work/IPQuality.json"
+          if ! TERM=xterm timeout 600 bash ip.sh -x "$WEBSHARE_PROXY" -4 -n -p -f -o "$report" >"$work/script.log" 2>&1; then
+            echo "::error::IPQuality did not complete successfully; raw output withheld for privacy."
+            exit 1
+          fi
+          if ! jq -e --arg ip "$exit_ip" '.Head.IP == $ip and (.Info | type == "object") and (.Score | type == "object")' "$report" >/dev/null 2>&1; then
+            echo "::error::Report missing, invalid, or does not match the verified proxy exit; raw report withheld."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ipquality-encrypted"
+          if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
+            echo "::error::Report encryption failed."
+            exit 1
+          fi
+          echo "IPQuality report generated and encrypted. Individual test failures may still be present in the report."
+
+      - name: Upload encrypted report only
+        if: inputs.full_report
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPQuality-encrypted
+          path: ${{ runner.temp }}/ipquality-encrypted/IPQuality.json.gpg
+          if-no-files-found: error
+          retention-days: 1
