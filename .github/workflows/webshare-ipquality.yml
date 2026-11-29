@@ -105,15 +105,18 @@ jobs:
           if [[ "$script_rc" == 1 ]]; then
             echo "IPv4-only exit code 1 accepted after validating report structure and exit IP."
           fi
-          if [[ ! -s "$IPQUALITY_ANSI_PATH" ]] || ! grep -Fq "$exit_ip" "$IPQUALITY_ANSI_PATH" || ! grep -q           if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
-            echo "::error::Report encryption failed."
+          if [[ ! -s "$IPQUALITY_ANSI_PATH" ]] || ! grep -Fq "$exit_ip" "$IPQUALITY_ANSI_PATH" || ! grep -q $'\033\[' "$IPQUALITY_ANSI_PATH"; then
+            echo "::error::Native ANSI report missing or invalid."
             exit 1
           fi
-          if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.ansi.gpg" "$IPQUALITY_ANSI_PATH" >/dev/null 2>&1; then
-            echo "::error::ANSI report encryption failed."
-            exit 1
-          fi
-          echo "Native ANSI and JSON reports generated and encrypted. Individual tests may still fail."
+          mkdir -p "$RUNNER_TEMP/ipquality-encrypted"
+          for ext in json ansi; do
+            if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.$ext.gpg" "$work/IPQuality.$ext" >/dev/null 2>&1; then
+              echo "::error::Report encryption failed."
+              exit 1
+            fi
+          done
+          echo "Native ANSI and JSON reports generated and encrypted."
 
       - name: Upload encrypted report only
         if: github.event_name == 'push' || inputs.full_report
@@ -121,24 +124,5 @@ jobs:
         with:
           name: IPQuality-encrypted
           path: ${{ runner.temp }}/ipquality-encrypted/*.gpg
-          if-no-files-found: error
-          retention-days: 1
-\\033\\[' "$IPQUALITY_ANSI_PATH"; then
-            echo "::error::Native ANSI report missing or invalid."
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/ipquality-encrypted"
-          if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
-            echo "::error::Report encryption failed."
-            exit 1
-          fi
-          echo "IPQuality report generated and encrypted. Individual test failures may still be present in the report."
-
-      - name: Upload encrypted report only
-        if: github.event_name == 'push' || inputs.full_report
-        uses: actions/upload-artifact@v4
-        with:
-          name: IPQuality-encrypted
-          path: ${{ runner.temp }}/ipquality-encrypted/IPQuality.json.gpg
           if-no-files-found: error
           retention-days: 1
