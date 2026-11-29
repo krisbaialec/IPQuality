@@ -1,6 +1,9 @@
 name: Webshare IPQuality (private report)
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/webshare-ipquality.yml']
   workflow_dispatch:
     inputs:
       full_report:
@@ -17,6 +20,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[ipquality-run]'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -26,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify reviewed script and install dependencies
-        if: inputs.full_report
+        if: github.event_name == 'push' || inputs.full_report
         shell: bash
         run: |
           test "$(git hash-object ip.sh)" = ae2c5151e927a003db88e8d7239cc5975b2efc95 || {
@@ -41,7 +45,7 @@ jobs:
         env:
           WEBSHARE_PROXY: ${{ secrets.WEBSHARE_PROXY }}
           REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
-          FULL_REPORT: ${{ inputs.full_report }}
+          FULL_REPORT: ${{ github.event_name == 'push' || inputs.full_report }}
         run: |
           set -euo pipefail
           umask 077
@@ -73,10 +77,22 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           report="$work/IPQuality.json"
+          export IPQUALITY_ANSI_PATH="$work/IPQuality.ansi"
+          # Keep upstream source untouched. Add a second native output to a
+          # temporary copy, after checking the original blob hash above.
+          python3 - "$work/ip.sh" <<'PY'
+          import pathlib, sys
+          source = pathlib.Path("ip.sh").read_text()
+          target = '*.[jJ][sS][oO][nN])echo "$ipjson" >>"$outputfile" 2>/dev/null'
+          assert source.count(target) == 1
+          source = source.replace(target, target + '\n' + 'printf "%s\\n" "$ip_report" >"$IPQUALITY_ANSI_PATH"')
+          pathlib.Path(sys.argv[1]).write_text(source)
+          PY
+          bash -n "$work/ip.sh"
           # Upstream ip.sh ends with an IPv6 conditional that returns 1
           # after a successful IPv4-only run. Validate the report, not just $?.
           script_rc=0
-          TERM=xterm timeout 600 bash ip.sh -x "$WEBSHARE_PROXY" -4 -n -p -f -o "$report" >"$work/script.log" 2>&1 || script_rc=$?
+          TERM=xterm timeout 600 bash "$work/ip.sh" -x "$WEBSHARE_PROXY" -4 -n -p -f -o "$report" >"$work/script.log" 2>&1 || script_rc=$?
           echo "IPQuality process exit code: $script_rc"
           if [[ "$script_rc" != 0 && "$script_rc" != 1 ]]; then
             echo "::error::IPQuality stopped unexpectedly; raw output withheld for privacy."
@@ -89,6 +105,28 @@ jobs:
           if [[ "$script_rc" == 1 ]]; then
             echo "IPv4-only exit code 1 accepted after validating report structure and exit IP."
           fi
+          if [[ ! -s "$IPQUALITY_ANSI_PATH" ]] || ! grep -Fq "$exit_ip" "$IPQUALITY_ANSI_PATH" || ! grep -q           if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
+            echo "::error::Report encryption failed."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.ansi.gpg" "$IPQUALITY_ANSI_PATH" >/dev/null 2>&1; then
+            echo "::error::ANSI report encryption failed."
+            exit 1
+          fi
+          echo "Native ANSI and JSON reports generated and encrypted. Individual tests may still fail."
+
+      - name: Upload encrypted report only
+        if: github.event_name == 'push' || inputs.full_report
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPQuality-encrypted
+          path: ${{ runner.temp }}/ipquality-encrypted/*.gpg
+          if-no-files-found: error
+          retention-days: 1
+\\033\\[' "$IPQUALITY_ANSI_PATH"; then
+            echo "::error::Native ANSI report missing or invalid."
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/ipquality-encrypted"
           if ! printf '%s\n' "$REPORT_PASSWORD" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/ipquality-encrypted/IPQuality.json.gpg" "$report" >/dev/null 2>&1; then
             echo "::error::Report encryption failed."
@@ -97,7 +135,7 @@ jobs:
           echo "IPQuality report generated and encrypted. Individual test failures may still be present in the report."
 
       - name: Upload encrypted report only
-        if: inputs.full_report
+        if: github.event_name == 'push' || inputs.full_report
         uses: actions/upload-artifact@v4
         with:
           name: IPQuality-encrypted
